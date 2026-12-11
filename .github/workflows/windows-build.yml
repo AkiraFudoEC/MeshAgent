@@ -27,7 +27,7 @@ jobs:
       run: |
         git clone --depth 1 --branch v1.5.2 https://github.com/xiph/opus.git opus-src
         $arch = if ("${{ matrix.platform }}" -eq "x86") { "Win32" } else { "${{ matrix.platform }}" }
-        cmake -S opus-src -B opus-build -A $arch -DBUILD_SHARED_LIBS=OFF -DOPUS_BUILD_PROGRAMS=OFF -DOPUS_BUILD_TESTING=OFF -DOPUS_INSTALL_PKG_CONFIG_MODULE=OFF -DCMAKE_POLICY_DEFAULT_CMP0091=NEW -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+        cmake -S opus-src -B opus-build -A $arch -DBUILD_SHARED_LIBS=OFF -DOPUS_STATIC_RUNTIME=ON -DOPUS_BUILD_PROGRAMS=OFF -DOPUS_BUILD_TESTING=OFF -DOPUS_INSTALL_PKG_CONFIG_MODULE=OFF -DCMAKE_POLICY_DEFAULT_CMP0091=NEW -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
         cmake --build opus-build --config Release --parallel
         New-Item -ItemType Directory -Force opus/include/opus, opus/libstatic | Out-Null
         Copy-Item opus-src/include/*.h opus/include/opus/

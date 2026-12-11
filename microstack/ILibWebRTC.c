@@ -48,15 +48,15 @@ limitations under the License.
 #define ILibStunClient_TIMEOUT 2
 #define ILibRUDP_WindowSize 32000
 #define ILibRUDP_StartBufferSize 2048
-#define ILibRUDP_StartMTU 1400
+#define ILibRUDP_StartMTU 1200
 #define ILibRUDP_MaxMTU 2048
 
-#define RTO_MIN 1000
+#define RTO_MIN 200
 #define RTO_MAX 6000
 #define RTO_ALPHA 0.125
 #define RTO_BETA 0.25
 
-#define ILibSCTP_MaxReceiverCredits 100000
+#define ILibSCTP_MaxReceiverCredits 262144
 #define ILibSCTP_MaxSenderCredits 0				// When we do real-time traffic, reduce the buffering. In theory, this should never be used, leave to zero
 #define ILibSCTP_Stream_SparseArraySize 16		// Must be a power of 2
 #define ILibSCTP_Stream_MaximumCount 1024		// This is what Chrome/Firefox Support
@@ -5209,7 +5209,7 @@ void ILibStun_ProcessSctpPacket(struct ILibStun_Module *obj, int session, char* 
 			o->SRTT = (int)(ILibGetUptime() - (long long)ILibUnaligned_Read64(buffer + ptr + 4));
 			o->RTTVAR = o->SRTT / 2;
 			o->RTO = o->SRTT + 4 * o->RTTVAR;
-			o->SSTHRESH = 4 * ILibRUDP_StartMTU;
+			o->SSTHRESH = 128 * ILibRUDP_StartMTU;
 			if (o->RTO < RTO_MIN) { o->RTO = RTO_MIN; }
 			ILibRemoteLogging_printf(ILibChainGetLogger(obj->ChainLink.ParentChain), ILibRemoteLogging_Modules_WebRTC_SCTP, ILibRemoteLogging_Flags_VerbosityLevel_1, "SCTP: %d received [COOKIE-ECHO]", session);
 
@@ -5770,8 +5770,8 @@ void ILibStun_CreateDtlsSession(struct ILibStun_Module *obj, int sessionId, int 
 	ILibSpinLock_Init(&(obj->dTlsSessions[sessionId]->Lock));
 	obj->dTlsSessions[sessionId]->parent = obj;
 	memcpy_s(obj->dTlsSessions[sessionId]->remoteInterface, sizeof(struct sockaddr_in6), remoteInterface, INET_SOCKADDR_LENGTH(remoteInterface->sin6_family));
-	obj->dTlsSessions[sessionId]->senderCredits = 4 * ILibRUDP_StartMTU;
-	obj->dTlsSessions[sessionId]->congestionWindowSize = 4 * ILibRUDP_StartMTU;
+	obj->dTlsSessions[sessionId]->senderCredits = 10 * ILibRUDP_StartMTU;
+	obj->dTlsSessions[sessionId]->congestionWindowSize = 10 * ILibRUDP_StartMTU;
 	obj->dTlsSessions[sessionId]->ssl = SSL_new(obj->SecurityContext);
 
 	SSL_set_ex_data(obj->dTlsSessions[sessionId]->ssl, ILibStunClientIndex, obj);
@@ -5919,7 +5919,7 @@ void ILibStun_DTLS_Success(struct ILibStun_Module *obj, int session, struct sock
 
 	ILibRemoteLogging_printf(ILibChainGetLogger(obj->ChainLink.ParentChain), ILibRemoteLogging_Modules_WebRTC_DTLS, ILibRemoteLogging_Flags_VerbosityLevel_1, "DTLS Session: %d [Handshake SUCCESS]", session);
 
-	obj->dTlsSessions[session]->SSTHRESH = 4 * ILibRUDP_StartMTU;
+	obj->dTlsSessions[session]->SSTHRESH = 128 * ILibRUDP_StartMTU;
 
 	IceSlot = obj->dTlsSessions[session]->iceStateSlot;
 	if (IceSlot >= 0)
