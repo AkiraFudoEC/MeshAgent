@@ -2,11 +2,8 @@
 
 #ifdef _MESH_AUDIO_OPUS
 
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <winsock2.h>
-#include <windows.h>
+#include <Windows.h>
+#include <mmreg.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
 #include <ksmedia.h>
@@ -26,46 +23,51 @@ static const GUID MESH_KSDATAFORMAT_SUBTYPE_PCM        = { 0x00000001, 0x0000, 0
 #define AUDIO_FRAME_FLOATS (AUDIO_FRAME_SAMPLES * AUDIO_TARGET_CHANNELS)
 #define AUDIO_MAX_PACKET 1500
 
-static INIT_ONCE g_audioLockOnce = INIT_ONCE_STATIC_INIT;
-static CRITICAL_SECTION g_audioLock;
+static volatile LONG g_audioSpin = 0;
 static HANDLE g_audioThread = NULL;
 static HANDLE g_audioStopEvent = NULL;
-static ILibKVM_WriteHandler g_audioWriteHandler = NULL;
+static kvm_audio_write_fn g_audioWriteFn = NULL;
 static void *g_audioReserved = NULL;
 
-static BOOL CALLBACK audio_init_lock(PINIT_ONCE initOnce, PVOID param, PVOID *context)
+static void audio_lock(void)
 {
-	UNREFERENCED_PARAMETER(initOnce);
-	UNREFERENCED_PARAMETER(param);
-	UNREFERENCED_PARAMETER(context);
-	InitializeCriticalSection(&g_audioLock);
-	return TRUE;
+	while (InterlockedExchange(&g_audioSpin, 1) != 0) { Sleep(0); }
+}
+
+static void audio_unlock(void)
+{
+	InterlockedExchange(&g_audioSpin, 0);
 }
 
 static void audio_emit_opus_frame(OpusEncoder *enc, const float *pcm48)
 {
 	unsigned char pkt[8 + AUDIO_MAX_PACKET];
 	int opusLen;
-	ILibKVM_WriteHandler wh;
+	unsigned short totalLen;
+	kvm_audio_write_fn wf;
 	void *res;
 
 	opusLen = opus_encode_float(enc, pcm48, AUDIO_FRAME_SAMPLES, pkt + 8, AUDIO_MAX_PACKET);
 	if (opusLen <= 0) return;
 
-	((unsigned short *)pkt)[0] = htons((unsigned short)MNG_KVM_AUDIO);
-	((unsigned short *)pkt)[1] = htons((unsigned short)(8 + opusLen));
+	totalLen = (unsigned short)(8 + opusLen);
+	pkt[0] = (unsigned char)((MNG_KVM_AUDIO >> 8) & 0xFF);
+	pkt[1] = (unsigned char)(MNG_KVM_AUDIO & 0xFF);
+	pkt[2] = (unsigned char)((totalLen >> 8) & 0xFF);
+	pkt[3] = (unsigned char)(totalLen & 0xFF);
 	pkt[4] = 1; // codec: 1 = Opus
 	pkt[5] = AUDIO_TARGET_CHANNELS;
-	((unsigned short *)pkt)[3] = htons((unsigned short)(AUDIO_TARGET_RATE / 100)); // 480 => 48000 Hz
+	pkt[6] = (unsigned char)((480 >> 8) & 0xFF); // 480 * 100 = 48000 Hz
+	pkt[7] = (unsigned char)(480 & 0xFF);
 
-	EnterCriticalSection(&g_audioLock);
-	wh = g_audioWriteHandler;
+	audio_lock();
+	wf = g_audioWriteFn;
 	res = g_audioReserved;
-	LeaveCriticalSection(&g_audioLock);
+	audio_unlock();
 
-	if (wh != NULL)
+	if (wf != NULL)
 	{
-		wh((char *)pkt, 8 + opusLen, res);
+		wf((char *)pkt, (int)totalLen, res);
 	}
 }
 
@@ -131,7 +133,6 @@ static DWORD WINAPI audio_capture_thread(LPVOID param)
 		DWORD srcRate = AUDIO_TARGET_RATE;
 		double step = 1.0, phase = 0.0;
 		float prevL = 0.0f, prevR = 0.0f;
-		int hasPrev = 0;
 
 		hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), NULL, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator), (void **)&pEnum);
 		if (FAILED(hr) || pEnum == NULL) goto cleanup_device;
@@ -228,7 +229,6 @@ static DWORD WINAPI audio_capture_thread(LPVOID param)
 					}
 					prevL = 0.0f;
 					prevR = 0.0f;
-					hasPrev = 0;
 					phase = 0.0;
 				}
 				else if (pData != NULL && numFrames > 0)
@@ -287,8 +287,6 @@ static DWORD WINAPI audio_capture_thread(LPVOID param)
 						}
 						phase -= (double)numFrames;
 						audio_read_sample_lr(pData + (size_t)(numFrames - 1) * (size_t)blockAlign, srcCh, bits, isFloat, &prevL, &prevR);
-						hasPrev = 1;
-						(void)hasPrev;
 					}
 				}
 
@@ -316,18 +314,17 @@ cleanup_device:
 	return 0;
 }
 
-extern "C" void kvm_audio_start(ILibKVM_WriteHandler writeHandler, void *reserved)
+extern "C" void kvm_audio_start(kvm_audio_write_fn writeFn, void *reserved)
 {
-	if (writeHandler == NULL) return;
-	InitOnceExecuteOnce(&g_audioLockOnce, audio_init_lock, NULL, NULL);
-	EnterCriticalSection(&g_audioLock);
-	g_audioWriteHandler = writeHandler;
+	if (writeFn == NULL) return;
+	audio_lock();
+	g_audioWriteFn = writeFn;
 	g_audioReserved = reserved;
 	if (g_audioThread != NULL)
 	{
 		if (WaitForSingleObject(g_audioThread, 0) == WAIT_TIMEOUT)
 		{
-			LeaveCriticalSection(&g_audioLock);
+			audio_unlock();
 			return;
 		}
 		CloseHandle(g_audioThread);
@@ -348,7 +345,7 @@ extern "C" void kvm_audio_start(ILibKVM_WriteHandler writeHandler, void *reserve
 			g_audioStopEvent = NULL;
 		}
 	}
-	LeaveCriticalSection(&g_audioLock);
+	audio_unlock();
 }
 
 extern "C" void kvm_audio_stop(void)
@@ -356,16 +353,15 @@ extern "C" void kvm_audio_stop(void)
 	HANDLE hThread = NULL;
 	HANDLE hEvent = NULL;
 
-	InitOnceExecuteOnce(&g_audioLockOnce, audio_init_lock, NULL, NULL);
-	EnterCriticalSection(&g_audioLock);
-	g_audioWriteHandler = NULL;
+	audio_lock();
+	g_audioWriteFn = NULL;
 	g_audioReserved = NULL;
 	hThread = g_audioThread;
 	hEvent = g_audioStopEvent;
 	g_audioThread = NULL;
 	g_audioStopEvent = NULL;
 	if (hEvent != NULL) SetEvent(hEvent);
-	LeaveCriticalSection(&g_audioLock);
+	audio_unlock();
 
 	if (hThread != NULL)
 	{
@@ -380,9 +376,9 @@ extern "C" void kvm_audio_stop(void)
 
 #else
 
-extern "C" void kvm_audio_start(ILibKVM_WriteHandler writeHandler, void *reserved)
+extern "C" void kvm_audio_start(kvm_audio_write_fn writeFn, void *reserved)
 {
-	(void)writeHandler;
+	(void)writeFn;
 	(void)reserved;
 }
 

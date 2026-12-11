@@ -472,6 +472,12 @@ unsigned char g_blockinput = 0;
 
 // Feed network data into the KVM. Return the number of bytes consumed.
 // This method consumes a single command.
+static ILibKVM_WriteHandler g_kvmAudioWriteHandler = NULL;
+static void kvm_audio_write_trampoline(char *buffer, int bufferLen, void *reserved)
+{
+	if (g_kvmAudioWriteHandler != NULL) { g_kvmAudioWriteHandler(buffer, bufferLen, reserved); }
+}
+
 int kvm_server_inputdata(char *block, int blocklen, ILibKVM_WriteHandler writeHandler, void *reserved)
 {
 	unsigned short type, size;
@@ -721,7 +727,8 @@ int kvm_server_inputdata(char *block, int blocklen, ILibKVM_WriteHandler writeHa
 		{
 			if (block[4] != 0)
 			{
-				kvm_audio_start(writeHandler, reserved);
+				g_kvmAudioWriteHandler = writeHandler;
+				kvm_audio_start(kvm_audio_write_trampoline, reserved);
 			}
 			else
 			{
