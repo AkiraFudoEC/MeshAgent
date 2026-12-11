@@ -20,6 +20,7 @@ limitations under the License.
 #include <stdio.h>
 #include "kvm.h"
 #include "tile.h"
+#include "audio_win.h"
 #include <signal.h>
 #include "input.h"
 #include <Winuser.h>
@@ -714,6 +715,21 @@ int kvm_server_inputdata(char *block, int blocklen, ILibKVM_WriteHandler writeHa
 			SCREEN_SEL_TARGET = x;
 		break;
 	}
+	case MNG_KVM_AUDIO:
+	{
+		if (size >= 6)
+		{
+			if (block[4] != 0)
+			{
+				kvm_audio_start(writeHandler, reserved);
+			}
+			else
+			{
+				kvm_audio_stop();
+			}
+		}
+		break;
+	}
 	}
 	return size;
 }
@@ -1215,6 +1231,7 @@ DWORD WINAPI kvm_server_mainloop_ex(LPVOID parm)
 		tileInfo = NULL;
 	}
 	KVMDEBUG("kvm_server_mainloop / end1", (int)GetCurrentThreadId());
+	kvm_audio_stop();
 	teardown_gdiplus();
 
 	KVMDEBUG("kvm_server_mainloop / end", (int)GetCurrentThreadId());

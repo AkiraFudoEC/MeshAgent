@@ -22,6 +22,17 @@ jobs:
     - uses: actions/checkout@v7
     - name: Setup Visual Studio
       uses: microsoft/setup-msbuild@v3
+    - name: Build static libopus (${{ matrix.platform }})
+      shell: pwsh
+      run: |
+        git clone --depth 1 --branch v1.5.2 https://github.com/xiph/opus.git opus-src
+        $arch = if ("${{ matrix.platform }}" -eq "x86") { "Win32" } else { "${{ matrix.platform }}" }
+        cmake -S opus-src -B opus-build -A $arch -DBUILD_SHARED_LIBS=OFF -DOPUS_BUILD_PROGRAMS=OFF -DOPUS_BUILD_TESTING=OFF -DOPUS_INSTALL_PKG_CONFIG_MODULE=OFF -DCMAKE_POLICY_DEFAULT_CMP0091=NEW -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+        cmake --build opus-build --config Release --parallel
+        New-Item -ItemType Directory -Force opus/include/opus, opus/libstatic | Out-Null
+        Copy-Item opus-src/include/*.h opus/include/opus/
+        Copy-Item opus-build/Release/opus.lib "opus/libstatic/opus_$arch.lib"
+        if (-not (Test-Path "opus/libstatic/opus_$arch.lib")) { throw "Missing opus_$arch.lib" }
     - name: Build ${{ matrix.platform }}
       run: msbuild MeshAgent-2022.sln /p:Configuration=Release /p:Platform=${{ matrix.platform }}
     - name: Upload ${{ matrix.platform }} artifacts

@@ -391,10 +391,26 @@ int APIENTRY _tWinMain(HINSTANCE hInstance,
 */
 
 
+static INIT_ONCE g_kvmWriteLockOnce = INIT_ONCE_STATIC_INIT;
+static CRITICAL_SECTION g_kvmWriteLock;
+
+static BOOL CALLBACK kvm_initWriteLock(PINIT_ONCE initOnce, PVOID param, PVOID *context)
+{
+	UNREFERENCED_PARAMETER(initOnce);
+	UNREFERENCED_PARAMETER(param);
+	UNREFERENCED_PARAMETER(context);
+	InitializeCriticalSection(&g_kvmWriteLock);
+	return TRUE;
+}
+
 ILibTransport_DoneState kvm_serviceWriteSink(char *buffer, int bufferLen, void *reserved)
 {
 	DWORD len;
+	UNREFERENCED_PARAMETER(reserved);
+	InitOnceExecuteOnce(&g_kvmWriteLockOnce, kvm_initWriteLock, NULL, NULL);
+	EnterCriticalSection(&g_kvmWriteLock);
 	WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), buffer, bufferLen, &len, NULL);
+	LeaveCriticalSection(&g_kvmWriteLock);
 	return ILibTransport_DoneState_COMPLETE;
 }
 BOOL CtrlHandler(DWORD fdwCtrlType)
