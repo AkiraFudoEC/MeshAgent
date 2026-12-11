@@ -316,7 +316,7 @@ char* ILibWrapper_SdpToBlock(char* sdp, int sdpLen, int *isActive, char **userna
 int ILibWrapper_BlockToSDPEx(char* block, int blockLen, char** username, char** password, char **sdp, char* serverReflexiveCandidateAddress, unsigned short serverReflexiveCandidatePort)
 {
 	char sdpTemplate1[] = "v=0\r\no=MeshAgent %u 0 IN IP4 0.0.0.0\r\ns=SIP Call\r\nt=0 0\r\na=ice-ufrag:%s\r\na=ice-pwd:%s\r\na=fingerprint:sha-256 %s\r\nm=application 1 DTLS/SCTP 5000\r\nc=IN IP4 0.0.0.0\r\na=sctpmap:5000 webrtc-datachannel 16\r\na=setup:%s\r\n";
-	char sdpTemplateRelay[] = "a=candidate:%d %d UDP %d %s %d typ relay raddr %u.%u.%u.%u %d\r\n";
+	char sdpTemplateRelay[] = "a=candidate:%d %d UDP %d %s %d typ relay raddr %u.%u.%u.%u rport %u\r\n";
 	char sdpTemplateLocalCand[] = "a=candidate:%d %d UDP %d %u.%u.%u.%u %u typ host\r\n";
 	char sdpTemplateSrflxCand[] = "a=candidate:%d %d UDP %d %s %u typ srflx raddr %u.%u.%u.%u rport %u\r\n";
 
@@ -388,11 +388,11 @@ int ILibWrapper_BlockToSDPEx(char* block, int blockLen, char** username, char** 
 	sdpLen = 2 + (int)sizeof(sdpTemplate1) + usernamelen + passwordlen + 7 + (dtlshashlen*3) + 7 + (2 *   (candidatecount * (12 + 21 + (int)sizeof(sdpTemplateLocalCand)))  );
 	if(serverReflexiveCandidateAddress!=NULL)
 	{
-		sdpLen += (2* (12 + 21 + (int)sizeof(sdpTemplateSrflxCand)));
+		sdpLen += (2* (12 + 21 + 46 + (int)sizeof(sdpTemplateSrflxCand)));
 	}
 	if(relayEndPoint!=NULL)
 	{
-		sdpLen += (2* (12 + 21 + (int)sizeof(sdpTemplateRelay)));
+		sdpLen += (2* (12 + 21 + 46 + (int)sizeof(sdpTemplateRelay)));
 	}
 
 	if((*sdp = (char*)malloc(sdpLen))==NULL){ILIBCRITICALEXIT(254);}
@@ -401,21 +401,29 @@ int ILibWrapper_BlockToSDPEx(char* block, int blockLen, char** username, char** 
 
 	x = sprintf_s(*sdp, sdpLen, sdpTemplate1, ILibUnaligned_Read32(junk)%1000000, *username, *password, dtlshash, isActive==0?"passive":"actpass");
 
-	for(c = 1; c <= 2; ++c)
 	{
-		for (i = 0; i < candidatecount; i++)
+		unsigned char r0 = candidatecount > 0 ? (unsigned char)candidates[0] : 0;
+		unsigned char r1 = candidatecount > 0 ? (unsigned char)candidates[1] : 0;
+		unsigned char r2 = candidatecount > 0 ? (unsigned char)candidates[2] : 0;
+		unsigned char r3 = candidatecount > 0 ? (unsigned char)candidates[3] : 0;
+		unsigned short rp = candidatecount > 0 ? ntohs(ILibUnaligned_Read16(candidates + 4)) : 0;
+
+		for(c = 1; c <= 2; ++c)
 		{
-			ptr = i*6;
-			x += sprintf_s(*sdp+x, sdpLen-x, sdpTemplateLocalCand, i, c, 2128609535-i, (unsigned char)candidates[ptr], (unsigned char)candidates[ptr+1], (unsigned char)candidates[ptr+2], (unsigned char)candidates[ptr+3], ntohs(ILibUnaligned_Read16(candidates+ptr+4)));
-		}
-		if(serverReflexiveCandidateAddress!=NULL)
-		{
-			x += sprintf_s(*sdp+x, sdpLen-x, sdpTemplateSrflxCand, i, c, 2128609535-i, serverReflexiveCandidateAddress, serverReflexiveCandidatePort, (unsigned char)candidates[0], (unsigned char)candidates[1], (unsigned char)candidates[2], (unsigned char)candidates[3], ntohs(ILibUnaligned_Read16(candidates+4)));
-			++i;
-		}
-		if(relayEndPoint!=NULL)
-		{
-			x += sprintf_s(*sdp+x, sdpLen-x, sdpTemplateRelay, i, c, 2128609535-i, relayAddressString, relayAddressPort,  (unsigned char)candidates[0], (unsigned char)candidates[1], (unsigned char)candidates[2], (unsigned char)candidates[3]);
+			for (i = 0; i < candidatecount; i++)
+			{
+				ptr = i*6;
+				x += sprintf_s(*sdp+x, sdpLen-x, sdpTemplateLocalCand, i, c, 2128609535-i, (unsigned char)candidates[ptr], (unsigned char)candidates[ptr+1], (unsigned char)candidates[ptr+2], (unsigned char)candidates[ptr+3], ntohs(ILibUnaligned_Read16(candidates+ptr+4)));
+			}
+			if(serverReflexiveCandidateAddress!=NULL)
+			{
+				x += sprintf_s(*sdp+x, sdpLen-x, sdpTemplateSrflxCand, i, c, 1694498815-i, serverReflexiveCandidateAddress, serverReflexiveCandidatePort, r0, r1, r2, r3, rp);
+				++i;
+			}
+			if(relayEndPoint!=NULL)
+			{
+				x += sprintf_s(*sdp+x, sdpLen-x, sdpTemplateRelay, i, c, 16777215-i, relayAddressString, relayAddressPort, r0, r1, r2, r3, rp);
+			}
 		}
 	}
 	password = NULL;
@@ -645,9 +653,14 @@ void ILibWrapper_WebRTC_OnStunResult(void* StunModule, ILibStun_Results Result, 
 			}
 			break;
 		case ILibStun_Results_Public_Interface:
+		case ILibStun_Results_Full_Cone_NAT:
+		case ILibStun_Results_Restricted_NAT:
+		case ILibStun_Results_Port_Restricted_NAT:
+		case ILibStun_Results_Symetric_NAT:
+		case ILibStun_Results_RFC5780_NOT_IMPLEMENTED:
 			if(connection->OnCandidates!=NULL)
 			{
-				connection->OnCandidates(connection, (struct sockaddr_in6*)PublicIP);
+				connection->OnCandidates(connection, PublicIP != NULL ? (struct sockaddr_in6*)PublicIP : NULL);
 			}
 			break;
 		case ILibStun_Results_No_NAT:
@@ -980,6 +993,22 @@ void ILibWrapper_WebRTC_Connection_SetStunServers(ILibWrapper_WebRTC_Connection 
 	ILibWrapper_WebRTC_ConnectionStruct *obj = (ILibWrapper_WebRTC_ConnectionStruct*) connection;
 	int i;
 
+	if (obj->stunServerList != NULL)
+	{
+		for (i = 0; i < obj->stunServerListLength; ++i)
+		{
+			free(obj->stunServerList[i]);
+		}
+		free(obj->stunServerList);
+		obj->stunServerList = NULL;
+	}
+	if (obj->stunServerFlags != NULL)
+	{
+		free(obj->stunServerFlags);
+		obj->stunServerFlags = NULL;
+	}
+	obj->stunServerListLength = 0;
+
 	if(serverLength<=0){return;}
 
 	if((obj->stunServerFlags = (char*)malloc(serverLength))==NULL){ILIBCRITICALEXIT(254);}
@@ -1004,6 +1033,8 @@ int ILibWrapper_WebRTC_PerformStunEx(ILibWrapper_WebRTC_ConnectionStruct *connec
 {
 	int i,delimiter;
 	struct sockaddr_in6 stunServer;
+	struct sockaddr_in6 resolved[8];
+	int resolvedCount, rIdx, foundV4;
 	unsigned short port;
 	char temp[255];
 	char *host;
@@ -1027,17 +1058,19 @@ int ILibWrapper_WebRTC_PerformStunEx(ILibWrapper_WebRTC_ConnectionStruct *connec
 				host = connection->stunServerList[i];
 				port = 3478;
 			}
-			if(ILibResolve(host, "http", &stunServer)==0)
+			foundV4 = 0;
+			resolvedCount = ILibResolveEx2(host, port, resolved, 8);
+			for (rIdx = 0; rIdx < resolvedCount; ++rIdx)
 			{
-				switch(stunServer.sin6_family)
+				if (resolved[rIdx].sin6_family == AF_INET)
 				{
-					case AF_INET:
-						((struct sockaddr_in*)&stunServer)->sin_port = htons(port);
-						break;
-					case AF_INET6:
-						stunServer.sin6_port = htons(port);
-						break;
+					memcpy(&stunServer, &resolved[rIdx], sizeof(struct sockaddr_in6));
+					foundV4 = 1;
+					break;
 				}
+			}
+			if(foundV4)
+			{
 				connection->stunIndex = i;
 				if(MappingDetection == 0)
 				{
@@ -1051,7 +1084,7 @@ int ILibWrapper_WebRTC_PerformStunEx(ILibWrapper_WebRTC_ConnectionStruct *connec
 			}
 			else
 			{
-				connection->stunServerFlags[i] = 2; // Could not resolve, so skip, and use another server
+				connection->stunServerFlags[i] = 2; // Could not resolve IPv4, so skip, and use another server
 			}
 		}
 		return(i<connection->stunServerListLength?0:1);

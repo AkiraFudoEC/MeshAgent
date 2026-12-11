@@ -64,23 +64,44 @@ extern void* ILibWrapper_WebRTC_Connection_GetStunModule(ILibWrapper_WebRTC_Conn
 
 duk_ret_t ILibWebRTC_Duktape_ConnectionFactory_SetTurn(duk_context *ctx)
 {
+	ILibWebRTC_TURN_ConnectFlags flags = (ILibWebRTC_TURN_ConnectFlags)Duktape_GetIntPropertyValue(ctx, 0, "Mode", (int)ILibWebRTC_TURN_ENABLED);
+	ILibWrapper_WebRTC_ConnectionFactory factory;
+
+	duk_push_this(ctx);
+	factory = Duktape_GetPointerProperty(ctx, -1, ILibDuktape_WebRTC_ConnectionFactoryPtr);
+	duk_pop(ctx);
+
+	if (flags == ILibWebRTC_TURN_DISABLED)
+	{
+		ILibWrapper_WebRTC_ConnectionFactory_SetTurnServer(factory, NULL, NULL, 0, NULL, 0, ILibWebRTC_TURN_DISABLED);
+		return 0;
+	}
+
 	char *host = Duktape_GetStringPropertyValue(ctx, 0, "Host", NULL);
-	int	 port = Duktape_GetIntPropertyValue(ctx, 0, "Port", 3478);
+	int port = Duktape_GetIntPropertyValue(ctx, 0, "Port", 3478);
 	duk_size_t usernameLen;
 	char *username = Duktape_GetStringPropertyValueEx(ctx, 0, "Username", NULL, &usernameLen);
 	duk_size_t passwordLen;
 	char *password = Duktape_GetStringPropertyValueEx(ctx, 0, "Password", "", &passwordLen);
-	ILibWebRTC_TURN_ConnectFlags flags = (ILibWebRTC_TURN_ConnectFlags)Duktape_GetIntPropertyValue(ctx, 0, "Mode", (int)ILibWebRTC_TURN_ENABLED);
-	struct sockaddr_in6* server;
-	ILibWrapper_WebRTC_ConnectionFactory factory;
+	struct sockaddr_in6 resolved[8];
+	struct sockaddr_in6 targetAddr;
+	int resolvedCount, rIdx, foundV4 = 0;
 
-	if (host == NULL || username == NULL) { password = NULL;  return(ILibDuktape_Error(ctx, "Invalid TURN parameters")); }
-	server = Duktape_IPAddress4_FromString(host, (unsigned short)port);
+	if (host == NULL || username == NULL) { password = NULL; return(ILibDuktape_Error(ctx, "Invalid TURN parameters")); }
+	resolvedCount = ILibResolveEx2(host, (unsigned short)port, resolved, 8);
+	if (resolvedCount <= 0) { password = NULL; return(ILibDuktape_Error(ctx, "Unable to resolve TURN host")); }
+	for (rIdx = 0; rIdx < resolvedCount; ++rIdx)
+	{
+		if (resolved[rIdx].sin6_family == AF_INET)
+		{
+			memcpy(&targetAddr, &resolved[rIdx], sizeof(struct sockaddr_in6));
+			foundV4 = 1;
+			break;
+		}
+	}
+	if (!foundV4) { memcpy(&targetAddr, &resolved[0], sizeof(struct sockaddr_in6)); }
 
-	duk_push_this(ctx);
-	factory = Duktape_GetPointerProperty(ctx, -1, "FactoryPtr");
-	
-	ILibWrapper_WebRTC_ConnectionFactory_SetTurnServer(factory, server, username, (int)usernameLen, password, (int)passwordLen, flags);
+	ILibWrapper_WebRTC_ConnectionFactory_SetTurnServer(factory, &targetAddr, username, (int)usernameLen, password, (int)passwordLen, flags);
 	password = NULL;
 	return 0;
 }
@@ -382,16 +403,27 @@ void ILibDuktape_WebRTC_OnDataChannel(ILibWrapper_WebRTC_Connection connection, 
 
 void ILibDuktape_WebRTC_offer_onCandidate(ILibWrapper_WebRTC_Connection connection, struct sockaddr_in6* candidate)
 {
-	if (candidate != NULL)
+	ILibWebRTC_Duktape_Handlers *ptrs = (ILibWebRTC_Duktape_Handlers*)ILibMemory_Extra(connection);
+	if (ILibMemory_CanaryOK(ptrs->emitter))
 	{
-		ILibWebRTC_Duktape_Handlers *ptrs = (ILibWebRTC_Duktape_Handlers*)ILibMemory_Extra(connection);
-		if (ILibMemory_CanaryOK(ptrs->emitter))
+		ILibDuktape_EventEmitter_SetupEmit(ptrs->ctx, ptrs->ConnectionObject, "candidate");		// [emit][this][candidate]
+		if (candidate != NULL)
 		{
-			ILibDuktape_EventEmitter_SetupEmit(ptrs->ctx, ptrs->ConnectionObject, "candidate");		// [emit][this][candidate]
+			char *sdp = ILibWrapper_WebRTC_Connection_AddServerReflexiveCandidateToLocalSDP(connection, candidate);
 			ILibDuktape_SockAddrToOptions(ptrs->ctx, candidate);									// [emit][this][candidate][options]
-			if (duk_pcall_method(ptrs->ctx, 2) != 0) { ILibDuktape_Process_UncaughtExceptionEx(ptrs->ctx, "webrtc.connection.onCandidate(): "); }
-			duk_pop(ptrs->ctx);										// ...
+			if (sdp != NULL)
+			{
+				duk_push_string(ptrs->ctx, sdp);													// [emit][this][candidate][options][sdp]
+				duk_put_prop_string(ptrs->ctx, -2, "sdp");											// [emit][this][candidate][options]
+				free(sdp);
+			}
 		}
+		else
+		{
+			duk_push_null(ptrs->ctx);																// [emit][this][candidate][null]
+		}
+		if (duk_pcall_method(ptrs->ctx, 2) != 0) { ILibDuktape_Process_UncaughtExceptionEx(ptrs->ctx, "webrtc.connection.onCandidate(): "); }
+		duk_pop(ptrs->ctx);																			// ...
 	}
 }
 duk_ret_t ILibDuktape_WebRTC_generateOffer(duk_context *ctx)
@@ -474,6 +506,49 @@ duk_ret_t ILibDuktape_WebRTC_createDataChannel(duk_context *ctx)
 		ILibDuktape_EventEmitter_AddOnce(((ILibDuktape_WebRTC_DataChannel*)retVal->userData)->emitter, "ack", OnAck);
 	}
 	return 1;
+}
+duk_ret_t ILibDuktape_WebRTC_setStunServers(duk_context *ctx)
+{
+	ILibWrapper_WebRTC_Connection connection = ILibDuktape_WebRTC_Native_GetConnection(ctx);
+	char serverBufs[16][256];
+	char *servers[16];
+	int count = 0;
+	duk_uarridx_t len, i;
+
+	if (!duk_is_array(ctx, 0)) { return(ILibDuktape_Error(ctx, "setStunServers(): expected array of strings")); }
+	len = (duk_uarridx_t)duk_get_length(ctx, 0);
+	for (i = 0; i < len && count < 16; ++i)
+	{
+		duk_get_prop_index(ctx, 0, i);
+		if (duk_is_string(ctx, -1))
+		{
+			duk_size_t slen = 0;
+			const char *s = duk_get_lstring(ctx, -1, &slen);
+			if (s != NULL)
+			{
+				if (slen >= 5 && (s[0] == 's' || s[0] == 'S') && (s[1] == 't' || s[1] == 'T') && (s[2] == 'u' || s[2] == 'U') && (s[3] == 'n' || s[3] == 'N') && s[4] == ':')
+				{
+					s += 5;
+					slen -= 5;
+				}
+				if (slen >= 2 && s[0] == '/' && s[1] == '/')
+				{
+					s += 2;
+					slen -= 2;
+				}
+				if (slen > 0 && slen < 255)
+				{
+					memcpy(serverBufs[count], s, slen);
+					serverBufs[count][slen] = '\0';
+					servers[count] = serverBufs[count];
+					++count;
+				}
+			}
+		}
+		duk_pop(ctx);
+	}
+	ILibWrapper_WebRTC_Connection_SetStunServers(connection, servers, count);
+	return 0;
 }
 duk_ret_t  ILibDuktape_WebRTC_addRemoteCandidate(duk_context *ctx)
 {
@@ -593,6 +668,7 @@ duk_ret_t ILibDuktape_WebRTC_CreateConnection(duk_context *ctx)
 	ILibDuktape_CreateInstanceMethod(ctx, "createDataChannel", ILibDuktape_WebRTC_createDataChannel, DUK_VARARGS);
 	ILibDuktape_CreateInstanceMethod(ctx, "closeDataChannels", ILibDuktape_WebRTC_closeDataChannels, 0);
 	ILibDuktape_CreateInstanceMethod(ctx, "addRemoteCandidate", ILibDuktape_WebRTC_addRemoteCandidate, 1);
+	ILibDuktape_CreateInstanceMethod(ctx, "setStunServers", ILibDuktape_WebRTC_setStunServers, 1);
 	ILibDuktape_CreateFinalizer(ctx, ILibDuktape_WebRTC_Connection_Finalizer);
 
 	return 1;
@@ -617,6 +693,7 @@ duk_ret_t ILibDuktape_WebRTC_newFactory(duk_context *ctx)
 	ILibDuktape_CreateFinalizer(ctx, ILibDuktape_WebRTC_ConnectionFactory_Finalizer);
 
 	ILibDuktape_CreateInstanceMethod(ctx, "createConnection", ILibDuktape_WebRTC_CreateConnection, 0);
+	ILibDuktape_CreateInstanceMethod(ctx, "setTurn", ILibWebRTC_Duktape_ConnectionFactory_SetTurn, 1);
 	return(1);
 }
 void ILibDuktape_WebRTC_Push(duk_context *ctx, void *chain)
@@ -639,6 +716,7 @@ void ILibDuktape_WebRTC_Push(duk_context *ctx, void *chain)
 	ILibDuktape_CreateFinalizer(ctx, ILibDuktape_WebRTC_ConnectionFactory_Finalizer);
 
 	ILibDuktape_CreateInstanceMethod(ctx, "createConnection", ILibDuktape_WebRTC_CreateConnection, 0);
+	ILibDuktape_CreateInstanceMethod(ctx, "setTurn", ILibWebRTC_Duktape_ConnectionFactory_SetTurn, 1);
 	ILibDuktape_CreateInstanceMethod(ctx, "createNewFactory", ILibDuktape_WebRTC_newFactory, 0);
 
 }
