@@ -1156,7 +1156,7 @@ DWORD WINAPI kvm_server_mainloop_ex(LPVOID parm)
 
 					while (!g_shutdown && (g_pause))
 					{
-						Sleep(50); /*printf(".");*/
+						Sleep(5); /*printf(".");*/
 					} // If the socket is in pause state, wait here. //ToDo: YLIAN!!!!
 
 					if (g_shutdown || SCALING_FACTOR != SCALING_FACTOR_NEW)

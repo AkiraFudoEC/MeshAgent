@@ -50,7 +50,9 @@ limitations under the License.
 #define ILibRUDP_StartBufferSize 2048
 #define ILibRUDP_StartMTU 1200
 #define ILibSCTP_MaxUserData 1152
-#define ILibSCTP_MaxCWND (48 * ILibRUDP_StartMTU)
+#define ILibSCTP_MaxCWND (160 * ILibRUDP_StartMTU)
+#define ILibSCTP_HoldHighWater 65536
+#define ILibSCTP_HoldLowWater 32768
 #define ILibRUDP_MaxMTU 2048
 
 #define RTO_MIN 250
@@ -751,6 +753,7 @@ typedef struct ILibStun_dTlsSession
 	char* pendingQueueTail;
 	unsigned short holdingCount;
 	unsigned int holdingByteCount;
+	int holdPaused;
 	char* holdingQueueHead;
 	char* holdingQueueTail;
 
@@ -3346,7 +3349,12 @@ ILibTransport_DoneState ILibStun_SctpSendDataEx(struct ILibStun_Module *obj, int
 #ifdef _WEBRTCDEBUG
 		if (obj->dTlsSessions[session]->onHold != NULL) { obj->dTlsSessions[session]->onHold(obj->dTlsSessions[session], "OnHold", obj->dTlsSessions[session]->holdingCount); }
 #endif
-		return ILibTransport_DoneState_INCOMPLETE; // Hold, we don't have anymore credits
+		if (obj->dTlsSessions[session]->holdingByteCount >= ILibSCTP_HoldHighWater)
+		{
+			obj->dTlsSessions[session]->holdPaused = 1;
+			return ILibTransport_DoneState_INCOMPLETE; // Backpressure above high-water mark
+		}
+		return ILibTransport_DoneState_COMPLETE;
 	}
 	
 	// Update the packet retry data
@@ -3410,7 +3418,8 @@ ILibTransport_DoneState ILibStun_SctpSendDataEx(struct ILibStun_Module *obj, int
 	{
 		// Send in a seperate packet
 		ILibRemoteLogging_printf(ILibChainGetLogger(obj->ChainLink.ParentChain), ILibRemoteLogging_Modules_WebRTC_SCTP, ILibRemoteLogging_Flags_VerbosityLevel_2, "...Sending as separate packet");
-		return ILibStun_SendSctpPacket(obj, session, rpacket->Data - 12, rpacket->PacketSize); // Problem sending
+		if (ILibStun_SendSctpPacket(obj, session, rpacket->Data - 12, rpacket->PacketSize) == ILibTransport_DoneState_ERROR) { return ILibTransport_DoneState_ERROR; }
+		return ILibTransport_DoneState_COMPLETE;
 	}
 	ILibRemoteLogging_printf(ILibChainGetLogger(obj->ChainLink.ParentChain), ILibRemoteLogging_Modules_WebRTC_SCTP, ILibRemoteLogging_Flags_VerbosityLevel_2, "...Complete");
 	return ILibTransport_DoneState_COMPLETE; // Everything is ok
@@ -4798,7 +4807,7 @@ void ILibStun_ProcessSctpPacket(struct ILibStun_Module *obj, int session, char* 
 		case RCTP_CHUNK_TYPE_SACK:
 		{
 			int FastRetryDisabled = 0;
-			int GapAckPtr = 0, DuplicatePtr = 0, oldHoldCount;
+			int GapAckPtr = 0, DuplicatePtr = 0;
 			unsigned int gstart, gend = 0;
 			//char* packet = NULL;
 			ILibSCTP_RPACKET* rpacket = NULL;
@@ -5157,7 +5166,6 @@ void ILibStun_ProcessSctpPacket(struct ILibStun_Module *obj, int session, char* 
 			// RCTPDEBUG(printf("RCTP_CHUNK_TYPE_SACK, Size=%d, TSN=%u, RC1=%u, PQ=%d, HQ=%d\r\n", chunksize, tsn, obj->dTlsSessions[session]->receiverCredits, obj->dTlsSessions[session]->pendingCount, obj->dTlsSessions[session]->holdingCount);)
 
 			// Send any packets in the holding queue that we can, we do this because we may now have more credits
-			oldHoldCount = o->holdingCount;
 			while (o->receiverCredits > 0 && o->holdingQueueHead != NULL)
 			{
 				rpacket = (ILibSCTP_RPACKET*)o->holdingQueueHead;
@@ -5213,8 +5221,9 @@ void ILibStun_ProcessSctpPacket(struct ILibStun_Module *obj, int session, char* 
 			}
 
 			// If we can now send more packets, notify the application
-			if (obj->OnSendOK != NULL && o->holdingCount == 0 && oldHoldCount > 0)
+			if (obj->OnSendOK != NULL && o->holdPaused != 0 && o->holdingByteCount <= ILibSCTP_HoldLowWater)
 			{
+				o->holdPaused = 0;
 				ILibSpinLock_UnLock(&(o->Lock));
 				// printf("SendOK\r\n");
 				obj->OnSendOK(obj, o, o->User);
@@ -5267,7 +5276,7 @@ void ILibStun_ProcessSctpPacket(struct ILibStun_Module *obj, int session, char* 
 			o->SRTT = (int)(ILibGetUptime() - (long long)ILibUnaligned_Read64(buffer + ptr + 4));
 			o->RTTVAR = o->SRTT / 2;
 			o->RTO = o->SRTT + 4 * o->RTTVAR;
-			o->SSTHRESH = 32 * ILibRUDP_StartMTU;
+			o->SSTHRESH = 64 * ILibRUDP_StartMTU;
 			if (o->RTO < RTO_MIN) { o->RTO = RTO_MIN; }
 			ILibRemoteLogging_printf(ILibChainGetLogger(obj->ChainLink.ParentChain), ILibRemoteLogging_Modules_WebRTC_SCTP, ILibRemoteLogging_Flags_VerbosityLevel_1, "SCTP: %d received [COOKIE-ECHO]", session);
 
@@ -5828,8 +5837,8 @@ void ILibStun_CreateDtlsSession(struct ILibStun_Module *obj, int sessionId, int 
 	ILibSpinLock_Init(&(obj->dTlsSessions[sessionId]->Lock));
 	obj->dTlsSessions[sessionId]->parent = obj;
 	memcpy_s(obj->dTlsSessions[sessionId]->remoteInterface, sizeof(struct sockaddr_in6), remoteInterface, INET_SOCKADDR_LENGTH(remoteInterface->sin6_family));
-	obj->dTlsSessions[sessionId]->senderCredits = 10 * ILibRUDP_StartMTU;
-	obj->dTlsSessions[sessionId]->congestionWindowSize = 10 * ILibRUDP_StartMTU;
+	obj->dTlsSessions[sessionId]->senderCredits = 16 * ILibRUDP_StartMTU;
+	obj->dTlsSessions[sessionId]->congestionWindowSize = 16 * ILibRUDP_StartMTU;
 	obj->dTlsSessions[sessionId]->RTO = RTO_MIN;
 	obj->dTlsSessions[sessionId]->ssl = SSL_new(obj->SecurityContext);
 
@@ -5978,7 +5987,7 @@ void ILibStun_DTLS_Success(struct ILibStun_Module *obj, int session, struct sock
 
 	ILibRemoteLogging_printf(ILibChainGetLogger(obj->ChainLink.ParentChain), ILibRemoteLogging_Modules_WebRTC_DTLS, ILibRemoteLogging_Flags_VerbosityLevel_1, "DTLS Session: %d [Handshake SUCCESS]", session);
 
-	obj->dTlsSessions[session]->SSTHRESH = 32 * ILibRUDP_StartMTU;
+	obj->dTlsSessions[session]->SSTHRESH = 64 * ILibRUDP_StartMTU;
 
 	IceSlot = obj->dTlsSessions[session]->iceStateSlot;
 	if (IceSlot >= 0)
