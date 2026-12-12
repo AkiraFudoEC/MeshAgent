@@ -50,12 +50,12 @@ limitations under the License.
 #define ILibRUDP_StartBufferSize 2048
 #define ILibRUDP_StartMTU 1200
 #define ILibSCTP_MaxUserData 1152
-#define ILibSCTP_MaxCWND (80 * ILibRUDP_StartMTU)
-#define ILibSCTP_HoldHighWater 32768
-#define ILibSCTP_HoldLowWater 16384
+#define ILibSCTP_MaxCWND (120 * ILibRUDP_StartMTU)
+#define ILibSCTP_HoldHighWater 24576
+#define ILibSCTP_HoldLowWater 8192
 #define ILibRUDP_MaxMTU 2048
 
-#define RTO_MIN 250
+#define RTO_MIN 200
 #define RTO_MAX 6000
 #define RTO_ALPHA 0.125
 #define RTO_BETA 0.25
@@ -3969,9 +3969,9 @@ void ILibStun_SctpResent(struct ILibStun_dTlsSession *obj)
 		if (obj->onT3RTX != NULL) { obj->onT3RTX(obj, "OnT3RTX", -1); }	// Debug event informing of the T3RTX timer expiration
 #endif
 		ILibRemoteLogging_printf(ILibChainGetLogger(obj->parent->ChainLink.ParentChain), ILibRemoteLogging_Modules_WebRTC_SCTP, ILibRemoteLogging_Flags_VerbosityLevel_3, "SCTP[%d]: T3TX Timer Expired", obj->sessionId);
-		obj->senderCredits = 2 * ILibRUDP_StartMTU;											// Set CWND to 2 MTU
-		obj->SSTHRESH = MAX(obj->congestionWindowSize / 2, 4 * ILibRUDP_StartMTU);			// Update Slow Start Threshold
-		obj->congestionWindowSize = 2 * ILibRUDP_StartMTU;									// Reset the size of the Congestion Window, keeping recovery non-stalled
+		obj->SSTHRESH = MAX((obj->congestionWindowSize * 7) / 10, 24 * ILibRUDP_StartMTU);
+		obj->congestionWindowSize = MAX(obj->congestionWindowSize / 2, 12 * ILibRUDP_StartMTU);
+		obj->senderCredits = MIN(obj->congestionWindowSize, 4 * ILibRUDP_StartMTU);
 #ifdef _WEBRTCDEBUG
 		if (obj->onCongestionWindowSizeChanged != NULL) { obj->onCongestionWindowSizeChanged(obj, "OnCongestionWindowSizeChanged", obj->congestionWindowSize); }
 #endif
@@ -4085,7 +4085,7 @@ void ILibStun_SctpOnTimeout(void *object)
 		ILibStun_SendSctpPacket(obj->parent, obj->sessionId, hb, 16);
 	}
 
-	ILibLifeTime_AddEx(obj->parent->Timer, ILibWebRTC_DTLS_TO_SCTP_HEARTBEAT_TIMER_OBJECT(obj), (obj->T3RTXTIME > 0 && obj->timervalue < 10) ? 100 : (100 + (200 * obj->timervalue)), &ILibStun_SctpOnTimeout, NULL);
+	ILibLifeTime_AddEx(obj->parent->Timer, ILibWebRTC_DTLS_TO_SCTP_HEARTBEAT_TIMER_OBJECT(obj), (obj->T3RTXTIME > 0 && obj->timervalue < 15) ? 40 : (100 + (200 * obj->timervalue)), &ILibStun_SctpOnTimeout, NULL);
 	ILibSpinLock_UnLock(&(obj->Lock));
 }
 
@@ -4969,10 +4969,10 @@ void ILibStun_ProcessSctpPacket(struct ILibStun_Module *obj, int session, char* 
 				if (o->onCongestionWindowSizeChanged != NULL) { o->onCongestionWindowSizeChanged(o, "OnCongestionWindowSizeChanged", o->congestionWindowSize); }
 #endif
 			}
-			else if (o->congestionWindowSize > o->SSTHRESH && o->FastRetransmitExitPoint == 0 && (int)(o->PARTIAL_BYTES_ACKED) >= o->congestionWindowSize && pbc >= o->congestionWindowSize && o->congestionWindowSize < ILibSCTP_MaxCWND)
+			else if (o->congestionWindowSize > o->SSTHRESH && o->FastRetransmitExitPoint == 0 && (int)(o->PARTIAL_BYTES_ACKED) >= o->congestionWindowSize && pbc >= (o->congestionWindowSize / 2) && o->congestionWindowSize < ILibSCTP_MaxCWND)
 			{
 				// When our Congestion Window is greater than the Slow Start Threshold, we only grow our Window if we are fully utilizing our congestion window
-				int cwndInc = ILibRUDP_StartMTU;
+				int cwndInc = 2 * ILibRUDP_StartMTU;
 				if (o->congestionWindowSize + cwndInc > ILibSCTP_MaxCWND) { cwndInc = ILibSCTP_MaxCWND - o->congestionWindowSize; }
 				o->PARTIAL_BYTES_ACKED = o->PARTIAL_BYTES_ACKED - o->congestionWindowSize;
 				o->congestionWindowSize += cwndInc;
@@ -5030,7 +5030,7 @@ void ILibStun_ProcessSctpPacket(struct ILibStun_Module *obj, int session, char* 
 #ifdef _WEBRTCDEBUG
 							if (o->onFastRecovery != NULL){ o->onFastRecovery(o, "OnFastRecovery", 1); }
 #endif
-							o->SSTHRESH = MAX((o->congestionWindowSize / 2), (4 * ILibRUDP_StartMTU));;
+							o->SSTHRESH = MAX(((o->congestionWindowSize * 7) / 10), (24 * ILibRUDP_StartMTU));
 							o->congestionWindowSize = o->SSTHRESH;
 							o->senderCredits = MIN(o->senderCredits, o->congestionWindowSize);
 							o->PARTIAL_BYTES_ACKED = 0;
@@ -5837,8 +5837,8 @@ void ILibStun_CreateDtlsSession(struct ILibStun_Module *obj, int sessionId, int 
 	ILibSpinLock_Init(&(obj->dTlsSessions[sessionId]->Lock));
 	obj->dTlsSessions[sessionId]->parent = obj;
 	memcpy_s(obj->dTlsSessions[sessionId]->remoteInterface, sizeof(struct sockaddr_in6), remoteInterface, INET_SOCKADDR_LENGTH(remoteInterface->sin6_family));
-	obj->dTlsSessions[sessionId]->senderCredits = 16 * ILibRUDP_StartMTU;
-	obj->dTlsSessions[sessionId]->congestionWindowSize = 16 * ILibRUDP_StartMTU;
+	obj->dTlsSessions[sessionId]->senderCredits = 24 * ILibRUDP_StartMTU;
+	obj->dTlsSessions[sessionId]->congestionWindowSize = 24 * ILibRUDP_StartMTU;
 	obj->dTlsSessions[sessionId]->RTO = RTO_MIN;
 	obj->dTlsSessions[sessionId]->ssl = SSL_new(obj->SecurityContext);
 
@@ -5987,7 +5987,7 @@ void ILibStun_DTLS_Success(struct ILibStun_Module *obj, int session, struct sock
 
 	ILibRemoteLogging_printf(ILibChainGetLogger(obj->ChainLink.ParentChain), ILibRemoteLogging_Modules_WebRTC_DTLS, ILibRemoteLogging_Flags_VerbosityLevel_1, "DTLS Session: %d [Handshake SUCCESS]", session);
 
-	obj->dTlsSessions[session]->SSTHRESH = 40 * ILibRUDP_StartMTU;
+	obj->dTlsSessions[session]->SSTHRESH = 64 * ILibRUDP_StartMTU;
 
 	IceSlot = obj->dTlsSessions[session]->iceStateSlot;
 	if (IceSlot >= 0)

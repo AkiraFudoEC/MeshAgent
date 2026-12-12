@@ -585,7 +585,7 @@ int kvm_server_inputdata(char *block, int blocklen, ILibKVM_WriteHandler writeHa
 		if (size >= 10)
 		{
 			int fr = ((int)ntohs(((unsigned short *)(block + 8))[0]));
-			if (fr >= 20 && fr <= 5000)
+			if (fr >= 10 && fr <= 5000)
 				FRAME_RATE_TIMER = fr;
 		}
 		if (size >= 8)
@@ -650,7 +650,7 @@ int kvm_server_inputdata(char *block, int blocklen, ILibKVM_WriteHandler writeHa
 	case MNG_KVM_FRAME_RATE_TIMER:
 	{
 		int fr = ((int)ntohs(((unsigned short *)(block))[2]));
-		if (fr >= 20 && fr <= 5000)
+		if (fr >= 10 && fr <= 5000)
 			FRAME_RATE_TIMER = fr;
 		break;
 	}
@@ -947,6 +947,7 @@ DWORD WINAPI kvm_server_mainloop_ex(LPVOID parm)
 	long mouseMove[3] = {0, 0, 0};
 	int sentHideCursor = 0;
 	long long captureFailedSince = 0;
+	long long frameStart = 0;
 
 	gPendingPackets = ILibQueue_Create();
 	KVM_InitMouseCursors(gPendingPackets);
@@ -1032,6 +1033,7 @@ DWORD WINAPI kvm_server_mainloop_ex(LPVOID parm)
 	// Loop and send only when a tile changes.
 	while (!g_shutdown)
 	{
+		frameStart = ILibGetUptime();
 		KVMDEBUG("kvm_server_mainloop / loop1", (int)GetCurrentThreadId());
 
 		// Reset all the flags to TILE_TODO
@@ -1210,20 +1212,14 @@ DWORD WINAPI kvm_server_mainloop_ex(LPVOID parm)
 
 		KVMDEBUG("kvm_server_mainloop / loop3", (int)GetCurrentThreadId());
 
-		// We can't go full speed here, we need to slow this down.
-		height = FRAME_RATE_TIMER;
+		// Pace to target FRAME_RATE_TIMER period (subtracting capture/encode elapsed time)
+		height = FRAME_RATE_TIMER - (int)(ILibGetUptime() - frameStart);
+		if (height < 1 && FRAME_RATE_TIMER > 0) { height = 1; }
 		while (!g_shutdown && height > 0)
 		{
-			if (height > 50)
-			{
-				height -= 50;
-				Sleep(50);
-			}
-			else
-			{
-				Sleep(height);
-				height = 0;
-			}
+			int step = (height > 20) ? 20 : height;
+			height -= step;
+			Sleep(step);
 			SleepEx(0, TRUE);
 		}
 	}
