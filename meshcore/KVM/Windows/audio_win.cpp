@@ -120,8 +120,9 @@ static DWORD WINAPI audio_capture_thread(LPVOID param)
 	float pcm48[AUDIO_FRAME_FLOATS];
 	int pcmCount = 0;
 	int silentPackets = 0;
+	HANDLE stopEvent = (HANDLE)param;
 
-	UNREFERENCED_PARAMETER(param);
+	if (stopEvent == NULL) return 0;
 
 	hrCo = CoInitializeEx(NULL, COINIT_MULTITHREADED);
 	enc = opus_encoder_create(AUDIO_TARGET_RATE, AUDIO_TARGET_CHANNELS, OPUS_APPLICATION_AUDIO, &err);
@@ -135,7 +136,7 @@ static DWORD WINAPI audio_capture_thread(LPVOID param)
 	opus_encoder_ctl(enc, OPUS_SET_COMPLEXITY(5));
 	opus_encoder_ctl(enc, OPUS_SET_VBR(1));
 
-	while (WaitForSingleObject(g_audioStopEvent, 0) != WAIT_OBJECT_0)
+	while (WaitForSingleObject(stopEvent, 0) == WAIT_TIMEOUT)
 	{
 		IMMDeviceEnumerator *pEnum = NULL;
 		IMMDevice *pDev = NULL;
@@ -200,7 +201,7 @@ static DWORD WINAPI audio_capture_thread(LPVOID param)
 		hr = pClient->Start();
 		if (FAILED(hr)) goto cleanup_device;
 
-		while (WaitForSingleObject(g_audioStopEvent, 5) == WAIT_TIMEOUT)
+		while (WaitForSingleObject(stopEvent, 5) == WAIT_TIMEOUT)
 		{
 			UINT32 pktFrames = 0;
 			hr = pCapture->GetNextPacketSize(&pktFrames);
@@ -315,7 +316,7 @@ cleanup_device:
 		if (pDev != NULL) { pDev->Release(); pDev = NULL; }
 		if (pEnum != NULL) { pEnum->Release(); pEnum = NULL; }
 
-		if (WaitForSingleObject(g_audioStopEvent, 200) == WAIT_OBJECT_0) break;
+		if (WaitForSingleObject(stopEvent, 200) != WAIT_TIMEOUT) break;
 	}
 
 	opus_encoder_destroy(enc);
@@ -347,7 +348,7 @@ extern "C" void kvm_audio_start(kvm_audio_write_fn writeFn, void *reserved)
 	g_audioStopEvent = CreateEvent(NULL, TRUE, FALSE, NULL);
 	if (g_audioStopEvent != NULL)
 	{
-		g_audioThread = CreateThread(NULL, 0, audio_capture_thread, NULL, 0, NULL);
+		g_audioThread = CreateThread(NULL, 0, audio_capture_thread, g_audioStopEvent, 0, NULL);
 		if (g_audioThread == NULL)
 		{
 			CloseHandle(g_audioStopEvent);
@@ -361,6 +362,7 @@ extern "C" void kvm_audio_stop(void)
 {
 	HANDLE hThread = NULL;
 	HANDLE hEvent = NULL;
+	DWORD waitRes = WAIT_OBJECT_0;
 
 	audio_lock();
 	g_audioWriteFn = NULL;
@@ -374,10 +376,10 @@ extern "C" void kvm_audio_stop(void)
 
 	if (hThread != NULL)
 	{
-		WaitForSingleObject(hThread, 2000);
+		waitRes = WaitForSingleObject(hThread, 3000);
 		CloseHandle(hThread);
 	}
-	if (hEvent != NULL)
+	if (hEvent != NULL && waitRes == WAIT_OBJECT_0)
 	{
 		CloseHandle(hEvent);
 	}

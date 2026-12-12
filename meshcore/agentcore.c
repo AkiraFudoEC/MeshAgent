@@ -843,9 +843,13 @@ void ILibDuktape_MeshAgent_Ready(ILibDuktape_EventEmitter *sender, char *eventNa
 }
 #ifdef _LINKVM
 #ifdef WIN32
+static RemoteDesktop_Ptrs * volatile g_activeRemoteDesktopPtrs = NULL;
+static volatile LONG g_activeRemoteDesktopGen = 0;
+
 typedef struct RemoteDesktop_KVM_WriteState
 {
 	RemoteDesktop_Ptrs *ptrs;
+	LONG gen;
 	size_t bufferLen;
 } RemoteDesktop_KVM_WriteState;
 
@@ -855,7 +859,7 @@ void ILibDuktape_MeshAgent_RemoteDesktop_KVM_WriteSink_Chain(void *chain, void *
 
 	RemoteDesktop_KVM_WriteState *state = (RemoteDesktop_KVM_WriteState*)ILibMemory_Extra(user);
 
-	if (ILibMemory_CanaryOK(state->ptrs) && state->ptrs->stream != NULL)
+	if (state->ptrs != NULL && state->ptrs == g_activeRemoteDesktopPtrs && state->gen == g_activeRemoteDesktopGen && state->ptrs->stream != NULL)
 	{
 		ILibDuktape_DuplexStream_WriteData(state->ptrs->stream, (char*)user, state->bufferLen);
 	}
@@ -890,17 +894,25 @@ ILibTransport_DoneState ILibDuktape_MeshAgent_RemoteDesktop_KVM_WriteSink(char *
 	if (!ILibMemory_CanaryOK(ptrs)) { return(ILibTransport_DoneState_ERROR); }
 
 #ifdef WIN32
-	if (duk_ctx_is_alive(ptrs->ctx))
 	{
-		if (!ILibIsRunningOnChainThread(duk_ctx_chain(ptrs->ctx)))
+		LONG gen = InterlockedCompareExchange(&g_activeRemoteDesktopGen, 0, 0);
+		duk_context *ctx;
+		void *chain;
+		if (InterlockedCompareExchangePointer((PVOID volatile *)&g_activeRemoteDesktopPtrs, NULL, NULL) != ptrs) { return(ILibTransport_DoneState_ERROR); }
+		ctx = ptrs->ctx;
+		if (ctx == NULL || !duk_ctx_is_alive(ctx)) { return(ILibTransport_DoneState_ERROR); }
+		chain = duk_ctx_chain(ctx);
+		if (chain == NULL) { return(ILibTransport_DoneState_ERROR); }
+		if (!ILibIsRunningOnChainThread(chain))
 		{
 			char *bstate = ILibMemory_SmartAllocateEx(bufferLen, sizeof(RemoteDesktop_KVM_WriteState));
 			RemoteDesktop_KVM_WriteState *state = (RemoteDesktop_KVM_WriteState*)ILibMemory_Extra(bstate);
 			memcpy_s(bstate, (size_t)bufferLen, buffer, (size_t)bufferLen);
 			state->ptrs = ptrs;
+			state->gen = gen;
 			// Allocation sizes include alignment padding, which is not part of the KVM packet.
 			state->bufferLen = (size_t)bufferLen;
-			ILibChain_RunOnMicrostackThreadEx3(duk_ctx_chain(ptrs->ctx), ILibDuktape_MeshAgent_RemoteDesktop_KVM_WriteSink_Chain, NULL, bstate);
+			ILibChain_RunOnMicrostackThreadEx3(chain, ILibDuktape_MeshAgent_RemoteDesktop_KVM_WriteSink_Chain, NULL, bstate);
 			return ILibTransport_DoneState_COMPLETE;		// Always returning complete, because we'll let the stream object handle flow control
 		}
 	}
@@ -967,6 +979,14 @@ void ILibDuktape_MeshAgent_RemoteDesktop_EndSink(ILibDuktape_DuplexStream *strea
 
 	// Peer disconnected the data channel
 	RemoteDesktop_Ptrs *ptrs = (RemoteDesktop_Ptrs*)ptr_user;
+#ifdef WIN32
+	if (g_activeRemoteDesktopPtrs == ptrs)
+	{
+		InterlockedExchangePointer((PVOID volatile *)&g_activeRemoteDesktopPtrs, NULL);
+		InterlockedIncrement(&g_activeRemoteDesktopGen);
+	}
+	kvm_cleanup();
+#endif
 	if (ptrs->ctx != NULL)
 	{
 		Duktape_Console_LogEx(ptrs->ctx, ILibDuktape_LogType_Info1, "KVM Session Ending");
@@ -1007,7 +1027,9 @@ void ILibDuktape_MeshAgent_RemoteDesktop_EndSink(ILibDuktape_DuplexStream *strea
 #endif
 		memset(ptrs, 0, sizeof(RemoteDesktop_Ptrs));
 	}
+#ifndef WIN32
 	kvm_cleanup();
+#endif
 }
 
 void ILibDuktape_MeshAgent_RemoteDesktop_PauseSink(ILibDuktape_DuplexStream *sender, void *user)
@@ -1068,6 +1090,14 @@ duk_ret_t ILibDuktape_MeshAgent_RemoteDesktop_Finalizer(duk_context *ctx)
 
 	if (ptrs->ctx != NULL)
 	{
+#ifdef WIN32
+		if (g_activeRemoteDesktopPtrs == ptrs)
+		{
+			InterlockedExchangePointer((PVOID volatile *)&g_activeRemoteDesktopPtrs, NULL);
+			InterlockedIncrement(&g_activeRemoteDesktopGen);
+		}
+		kvm_cleanup();
+#endif
 		duk_push_heapptr(ptrs->ctx, ptrs->MeshAgentObject);			// [MeshAgent]
 		duk_del_prop_string(ptrs->ctx, -1, REMOTE_DESKTOP_STREAM);
 		duk_pop(ptrs->ctx);											// ...
@@ -1081,7 +1111,9 @@ duk_ret_t ILibDuktape_MeshAgent_RemoteDesktop_Finalizer(duk_context *ctx)
 			ILibProcessPipe_FreePipe(ptrs->kvmPipe);
 		}
 #endif
+#ifndef WIN32
 		kvm_cleanup();
+#endif
 #endif
 	}
 	return 0;
@@ -1359,6 +1391,10 @@ duk_ret_t ILibDuktape_MeshAgent_getRemoteDesktop(duk_context *ctx)
 	ptrs->ctx = ctx;
 	ptrs->object = duk_get_heapptr(ctx, -1);
 	ptrs->stream = ILibDuktape_DuplexStream_InitEx(ctx, ILibDuktape_MeshAgent_RemoteDesktop_WriteSink, ILibDuktape_MeshAgent_RemoteDesktop_EndSink, ILibDuktape_MeshAgent_RemoteDesktop_PauseSink, ILibDuktape_MeshAgent_RemoteDesktop_ResumeSink, ILibDuktape_MeshAgent_remoteDesktop_unshiftSink, ptrs);
+#ifdef WIN32
+	InterlockedIncrement(&g_activeRemoteDesktopGen);
+	InterlockedExchangePointer((PVOID volatile *)&g_activeRemoteDesktopPtrs, ptrs);
+#endif
 	ILibDuktape_CreateFinalizer(ctx, ILibDuktape_MeshAgent_RemoteDesktop_Finalizer);
 	ptrs->stream->readableStream->PipeHookHandler = ILibDuktape_MeshAgent_RemoteDesktop_PipeHook;
 	

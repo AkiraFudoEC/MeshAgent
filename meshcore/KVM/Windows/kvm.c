@@ -472,10 +472,11 @@ unsigned char g_blockinput = 0;
 
 // Feed network data into the KVM. Return the number of bytes consumed.
 // This method consumes a single command.
-static ILibKVM_WriteHandler g_kvmAudioWriteHandler = NULL;
+static ILibKVM_WriteHandler volatile g_kvmAudioWriteHandler = NULL;
 static void kvm_audio_write_trampoline(char *buffer, int bufferLen, void *reserved)
 {
-	if (!g_shutdown && g_kvmAudioWriteHandler != NULL) { g_kvmAudioWriteHandler(buffer, bufferLen, reserved); }
+	ILibKVM_WriteHandler wh = g_kvmAudioWriteHandler;
+	if (!g_shutdown && wh != NULL) { wh(buffer, bufferLen, reserved); }
 }
 
 int kvm_server_inputdata(char *block, int blocklen, ILibKVM_WriteHandler writeHandler, void *reserved)
@@ -1238,7 +1239,7 @@ DWORD WINAPI kvm_server_mainloop_ex(LPVOID parm)
 		tileInfo = NULL;
 	}
 	KVMDEBUG("kvm_server_mainloop / end1", (int)GetCurrentThreadId());
-	kvm_audio_stop();
+	if (g_shutdown) { kvm_audio_stop(); }
 	teardown_gdiplus();
 
 	KVMDEBUG("kvm_server_mainloop / end", (int)GetCurrentThreadId());
