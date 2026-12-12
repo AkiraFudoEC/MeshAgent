@@ -50,6 +50,7 @@ limitations under the License.
 #define ILibRUDP_StartBufferSize 2048
 #define ILibRUDP_StartMTU 1200
 #define ILibSCTP_MaxUserData 1152
+#define ILibSCTP_MaxCWND (48 * ILibRUDP_StartMTU)
 #define ILibRUDP_MaxMTU 2048
 
 #define RTO_MIN 250
@@ -3959,9 +3960,9 @@ void ILibStun_SctpResent(struct ILibStun_dTlsSession *obj)
 		if (obj->onT3RTX != NULL) { obj->onT3RTX(obj, "OnT3RTX", -1); }	// Debug event informing of the T3RTX timer expiration
 #endif
 		ILibRemoteLogging_printf(ILibChainGetLogger(obj->parent->ChainLink.ParentChain), ILibRemoteLogging_Modules_WebRTC_SCTP, ILibRemoteLogging_Flags_VerbosityLevel_3, "SCTP[%d]: T3TX Timer Expired", obj->sessionId);
-		obj->senderCredits = ILibRUDP_StartMTU;												// Set CWND to 1 MTU
+		obj->senderCredits = 2 * ILibRUDP_StartMTU;											// Set CWND to 2 MTU
 		obj->SSTHRESH = MAX(obj->congestionWindowSize / 2, 4 * ILibRUDP_StartMTU);			// Update Slow Start Threshold
-		obj->congestionWindowSize = ILibRUDP_StartMTU;										// Reset the size of the Congestion Window, so that we'll initialy only have one SCTP packet in flight
+		obj->congestionWindowSize = 2 * ILibRUDP_StartMTU;									// Reset the size of the Congestion Window, keeping recovery non-stalled
 #ifdef _WEBRTCDEBUG
 		if (obj->onCongestionWindowSizeChanged != NULL) { obj->onCongestionWindowSizeChanged(obj, "OnCongestionWindowSizeChanged", obj->congestionWindowSize); }
 #endif
@@ -4075,7 +4076,7 @@ void ILibStun_SctpOnTimeout(void *object)
 		ILibStun_SendSctpPacket(obj->parent, obj->sessionId, hb, 16);
 	}
 
-	ILibLifeTime_AddEx(obj->parent->Timer, ILibWebRTC_DTLS_TO_SCTP_HEARTBEAT_TIMER_OBJECT(obj), 100 + (200 * obj->timervalue), &ILibStun_SctpOnTimeout, NULL);
+	ILibLifeTime_AddEx(obj->parent->Timer, ILibWebRTC_DTLS_TO_SCTP_HEARTBEAT_TIMER_OBJECT(obj), (obj->T3RTXTIME > 0 && obj->timervalue < 10) ? 100 : (100 + (200 * obj->timervalue)), &ILibStun_SctpOnTimeout, NULL);
 	ILibSpinLock_UnLock(&(obj->Lock));
 }
 
@@ -4809,6 +4810,7 @@ void ILibStun_ProcessSctpPacket(struct ILibStun_Module *obj, int session, char* 
 			unsigned int lastTSNX = 0;
 			int windowReset = 0;
 			int cumulativeTSNAdvanced = 0;
+			int newlyAckedBytes = 0;
 			int pbc = o->pendingByteCount;
 
 			o->zeroWindowProbeTime = 0;
@@ -4873,11 +4875,15 @@ void ILibStun_ProcessSctpPacket(struct ILibStun_Module *obj, int session, char* 
 						}
 					}
 				}
-				cumulativeTSNAdvanced += (((ILibSCTP_RPACKET*)o->pendingQueueHead)->PacketSize - (12 + 16));
-				o->pendingByteCount -= (((ILibSCTP_RPACKET*)o->pendingQueueHead)->PacketSize - (12 + 16));
-				o->pendingCount--;
 				rpacket = (ILibSCTP_RPACKET*)o->pendingQueueHead;
-				o->pendingQueueHead = (char*)((ILibSCTP_RPACKET*)o->pendingQueueHead)->NextPacket;
+				{
+					int pktPayload = (int)(rpacket->PacketSize - (12 + 16));
+					cumulativeTSNAdvanced += pktPayload;
+					if (rpacket->PacketGAPCounter != 0xFE) { newlyAckedBytes += pktPayload; }
+					o->pendingByteCount -= pktPayload;
+				}
+				o->pendingCount--;
+				o->pendingQueueHead = (char*)rpacket->NextPacket;
 				if (o->pendingQueueHead == NULL) { o->pendingQueueTail = NULL; }
 				else { tsnx = ntohl(((ILibSCTP_DataPayload*)((ILibSCTP_RPACKET*)o->pendingQueueHead)->Data)->TSN); }
 
@@ -4893,7 +4899,7 @@ void ILibStun_ProcessSctpPacket(struct ILibStun_Module *obj, int session, char* 
 			}
 			else
 			{
-				o->senderCredits += cumulativeTSNAdvanced; // These bytes are no longer in-flight
+				o->senderCredits += newlyAckedBytes; // These bytes are no longer in-flight
 				o->receiverCredits += cumulativeTSNAdvanced;
 
 				if (o->senderCredits > o->congestionWindowSize) { o->senderCredits = o->congestionWindowSize; }
@@ -4942,19 +4948,27 @@ void ILibStun_ProcessSctpPacket(struct ILibStun_Module *obj, int session, char* 
 					o->receiverCredits = (int)(arwnd - o->pendingByteCount);
 				}
 			}
-			if (o->congestionWindowSize <= o->SSTHRESH && o->FastRetransmitExitPoint == 0 && cumulativeTSNAdvanced != 0 && o->congestionWindowSize < ILibSCTP_MaxReceiverCredits)
+			if (o->congestionWindowSize <= o->SSTHRESH && o->FastRetransmitExitPoint == 0 && cumulativeTSNAdvanced != 0 && o->congestionWindowSize < ILibSCTP_MaxCWND)
 			{
 				// When our window is smaller than the Slow Start Threshold, we can only grow our Window by the MIN of the total bytes ACK'ed, or one MTU
-				o->congestionWindowSize += MIN(cumulativeTSNAdvanced, ILibRUDP_StartMTU);
+				int cwndInc = MIN(cumulativeTSNAdvanced, ILibRUDP_StartMTU);
+				if (o->congestionWindowSize + cwndInc > ILibSCTP_MaxCWND) { cwndInc = ILibSCTP_MaxCWND - o->congestionWindowSize; }
+				o->congestionWindowSize += cwndInc;
+				o->senderCredits += cwndInc;
+				if (o->senderCredits > o->congestionWindowSize) { o->senderCredits = o->congestionWindowSize; }
 #ifdef _WEBRTCDEBUG
 				if (o->onCongestionWindowSizeChanged != NULL) { o->onCongestionWindowSizeChanged(o, "OnCongestionWindowSizeChanged", o->congestionWindowSize); }
 #endif
 			}
-			else if (o->congestionWindowSize > o->SSTHRESH && (int)(o->PARTIAL_BYTES_ACKED) >= o->congestionWindowSize && pbc >= o->congestionWindowSize)
+			else if (o->congestionWindowSize > o->SSTHRESH && o->FastRetransmitExitPoint == 0 && (int)(o->PARTIAL_BYTES_ACKED) >= o->congestionWindowSize && pbc >= o->congestionWindowSize && o->congestionWindowSize < ILibSCTP_MaxCWND)
 			{
 				// When our Congestion Window is greater than the Slow Start Threshold, we only grow our Window if we are fully utilizing our congestion window
-				o->congestionWindowSize += ILibRUDP_StartMTU;
+				int cwndInc = ILibRUDP_StartMTU;
+				if (o->congestionWindowSize + cwndInc > ILibSCTP_MaxCWND) { cwndInc = ILibSCTP_MaxCWND - o->congestionWindowSize; }
 				o->PARTIAL_BYTES_ACKED = o->PARTIAL_BYTES_ACKED - o->congestionWindowSize;
+				o->congestionWindowSize += cwndInc;
+				o->senderCredits += cwndInc;
+				if (o->senderCredits > o->congestionWindowSize) { o->senderCredits = o->congestionWindowSize; }
 			}
 
 			//printf("ARK-STR %d GAPS, %d SENDS\r\n", GapAckCount, SendCount);
@@ -4988,11 +5002,12 @@ void ILibStun_ProcessSctpPacket(struct ILibStun_Module *obj, int session, char* 
 					else
 					{
 						// This packet was received by the peer
-						if (frt < 0xFD)
+						if (frt != 0xFE && frt != 0xFD)
 						{
 							// This is the first time this packet was GAP ACK'ed
 							frt = 0xFE; // This packet was forward ACKed by the peer. Ban this packet from being retransmitted for now
 							o->senderCredits += (rpacket->PacketSize - (12 + 16));
+							if (o->senderCredits > o->congestionWindowSize) { o->senderCredits = o->congestionWindowSize; }
 							o->PARTIAL_BYTES_ACKED += (rpacket->PacketSize - (12 + 16));
 						}
 					}
@@ -5047,6 +5062,7 @@ void ILibStun_ProcessSctpPacket(struct ILibStun_Module *obj, int session, char* 
 							rpacket->LastSentTimeStamp = o->lastSackTime;								// Update Send Time, used for retry
 							ILibStun_SendSctpPacket(obj, session, rpacket->Data - 12, rpacket->PacketSize);
 							rpacket->PacketResendCounter++;												// Add to the packet resent counter
+							frt = 0;
 							ILibRemoteLogging_printf(ILibChainGetLogger(obj->ChainLink.ParentChain), ILibRemoteLogging_Modules_WebRTC_SCTP, ILibRemoteLogging_Flags_VerbosityLevel_3, "...TSN=%u", ntohl(((ILibSCTP_DataPayload*)(rpacket->Data))->TSN));
 							//printf("RESEND COUNT %d, TSN=%u\r\n", ((unsigned char*)(packet + sizeof(char*) + 2))[0], tsnx);
 
@@ -5076,6 +5092,7 @@ void ILibStun_ProcessSctpPacket(struct ILibStun_Module *obj, int session, char* 
 								
 								ILibRemoteLogging_printf(ILibChainGetLogger(obj->ChainLink.ParentChain), ILibRemoteLogging_Modules_WebRTC_SCTP, ILibRemoteLogging_Flags_VerbosityLevel_3, "SCTP[%d]: Retransmitting/T3RTX Expired", o->sessionId);
 								ILibStun_SendSctpPacket(obj, session, rpacket->Data - 12, rpacket->PacketSize);
+								frt = 0;
 #ifdef _WEBRTCDEBUG
 								//if (o->onSendRetry != NULL) { o->onSendRetry(obj, "OnSendRetry", ((unsigned short*)(rpacket->Data + sizeof(char*)))[0]); }
 								if (o->onSendRetry != NULL) { o->onSendRetry(o, "OnSendRetry", ntohl(((unsigned int*)rpacket->Data)[1])); }
@@ -5098,6 +5115,7 @@ void ILibStun_ProcessSctpPacket(struct ILibStun_Module *obj, int session, char* 
 						o->lastRetransmitTime = o->lastSackTime; // Every time we retransmit, we need to take note of it, for RTT purposes
 
 						ILibStun_SendSctpPacket(obj, session, rpacket->Data - 12, rpacket->PacketSize);
+						frt = 0;
 #ifdef _WEBRTCDEBUG
 						//if (o->onSendRetry != NULL) { o->onSendRetry(obj, "OnSendRetry", ((unsigned short*)(rpacket->Data + sizeof(char*)))[0]); }
 						if (o->onSendRetry != NULL) { o->onSendRetry(o, "OnSendRetry", ntohl(((unsigned int*)rpacket->Data)[1])); }
@@ -5111,6 +5129,28 @@ void ILibStun_ProcessSctpPacket(struct ILibStun_Module *obj, int session, char* 
 			}
 
 			if (lastTSNX != 0 && o->FastRetransmitExitPoint == 0) { o->FastRetransmitExitPoint = lastTSNX; }  // Set the Fast Recovery Exit Point
+
+			// Retransmit any pending 0xFF packets (covers tail losses when GapAckCount == 0 or TSN > gend)
+			rpacket = (ILibSCTP_RPACKET*)o->pendingQueueHead;
+			while (rpacket != NULL && o->senderCredits > 0)
+			{
+				if (rpacket->PacketGAPCounter == 0xFF)
+				{
+					int pktPayload = (int)(rpacket->PacketSize - (12 + 16));
+					if (o->senderCredits < pktPayload) break;
+					rpacket->PacketGAPCounter = 0;
+					rpacket->LastSentTimeStamp = o->lastSackTime;
+					rpacket->PacketResendCounter++;
+					o->senderCredits -= pktPayload;
+					o->lastRetransmitTime = o->lastSackTime;
+					if (o->T3RTXTIME == 0)
+					{
+						o->T3RTXTIME = o->lastSackTime;
+					}
+					ILibStun_SendSctpPacket(obj, session, rpacket->Data - 12, rpacket->PacketSize);
+				}
+				rpacket = rpacket->NextPacket;
+			}
 
 			// printf("ARK-END %d GAPS, %d SENDS\r\n", GapAckCount, SendCount);
 
