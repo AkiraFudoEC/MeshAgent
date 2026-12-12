@@ -50,9 +50,9 @@ limitations under the License.
 #define ILibRUDP_StartBufferSize 2048
 #define ILibRUDP_StartMTU 1200
 #define ILibSCTP_MaxUserData 1152
-#define ILibSCTP_MaxCWND (160 * ILibRUDP_StartMTU)
-#define ILibSCTP_HoldHighWater 65536
-#define ILibSCTP_HoldLowWater 32768
+#define ILibSCTP_MaxCWND (80 * ILibRUDP_StartMTU)
+#define ILibSCTP_HoldHighWater 32768
+#define ILibSCTP_HoldLowWater 16384
 #define ILibRUDP_MaxMTU 2048
 
 #define RTO_MIN 250
@@ -5276,7 +5276,7 @@ void ILibStun_ProcessSctpPacket(struct ILibStun_Module *obj, int session, char* 
 			o->SRTT = (int)(ILibGetUptime() - (long long)ILibUnaligned_Read64(buffer + ptr + 4));
 			o->RTTVAR = o->SRTT / 2;
 			o->RTO = o->SRTT + 4 * o->RTTVAR;
-			o->SSTHRESH = 64 * ILibRUDP_StartMTU;
+			o->SSTHRESH = 40 * ILibRUDP_StartMTU;
 			if (o->RTO < RTO_MIN) { o->RTO = RTO_MIN; }
 			ILibRemoteLogging_printf(ILibChainGetLogger(obj->ChainLink.ParentChain), ILibRemoteLogging_Modules_WebRTC_SCTP, ILibRemoteLogging_Flags_VerbosityLevel_1, "SCTP: %d received [COOKIE-ECHO]", session);
 
@@ -5987,7 +5987,7 @@ void ILibStun_DTLS_Success(struct ILibStun_Module *obj, int session, struct sock
 
 	ILibRemoteLogging_printf(ILibChainGetLogger(obj->ChainLink.ParentChain), ILibRemoteLogging_Modules_WebRTC_DTLS, ILibRemoteLogging_Flags_VerbosityLevel_1, "DTLS Session: %d [Handshake SUCCESS]", session);
 
-	obj->dTlsSessions[session]->SSTHRESH = 64 * ILibRUDP_StartMTU;
+	obj->dTlsSessions[session]->SSTHRESH = 40 * ILibRUDP_StartMTU;
 
 	IceSlot = obj->dTlsSessions[session]->iceStateSlot;
 	if (IceSlot >= 0)

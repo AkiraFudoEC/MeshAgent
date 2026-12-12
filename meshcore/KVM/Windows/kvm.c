@@ -475,7 +475,7 @@ unsigned char g_blockinput = 0;
 static ILibKVM_WriteHandler g_kvmAudioWriteHandler = NULL;
 static void kvm_audio_write_trampoline(char *buffer, int bufferLen, void *reserved)
 {
-	if (g_kvmAudioWriteHandler != NULL) { g_kvmAudioWriteHandler(buffer, bufferLen, reserved); }
+	if (!g_shutdown && g_kvmAudioWriteHandler != NULL) { g_kvmAudioWriteHandler(buffer, bufferLen, reserved); }
 }
 
 int kvm_server_inputdata(char *block, int blocklen, ILibKVM_WriteHandler writeHandler, void *reserved)
@@ -1488,6 +1488,7 @@ void kvm_cleanup()
 	// ILIBMESSAGE("KVMBREAK-CLEAN\r\n");
 	KVMDEBUG("kvm_cleanup", 0);
 	g_shutdown = 1;
+	kvm_audio_stop();
 	if (gChildProcess != NULL)
 	{
 		ILibRemoteLogging_printf(ILibChainGetLogger(gILibChain), ILibRemoteLogging_Modules_Agent_KVM, ILibRemoteLogging_Flags_VerbosityLevel_1, "KVM.c/kvm_cleanup: Attempting to kill child process");

@@ -855,7 +855,10 @@ void ILibDuktape_MeshAgent_RemoteDesktop_KVM_WriteSink_Chain(void *chain, void *
 
 	RemoteDesktop_KVM_WriteState *state = (RemoteDesktop_KVM_WriteState*)ILibMemory_Extra(user);
 
-	ILibDuktape_DuplexStream_WriteData(state->ptrs->stream, (char*)user, state->bufferLen);
+	if (ILibMemory_CanaryOK(state->ptrs) && state->ptrs->stream != NULL)
+	{
+		ILibDuktape_DuplexStream_WriteData(state->ptrs->stream, (char*)user, state->bufferLen);
+	}
 	ILibMemory_Free(user);
 }
 #endif

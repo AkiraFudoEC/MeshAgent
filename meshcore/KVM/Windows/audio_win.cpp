@@ -86,6 +86,20 @@ static void audio_read_sample_lr(const unsigned char *frame, int channels, int b
 		l = (float)s[0] / 32768.0f;
 		r = (channels > 1) ? ((float)s[1] / 32768.0f) : l;
 	}
+	else if (!isFloat && bitsPerSample == 24)
+	{
+		uint32_t u0 = (uint32_t)frame[0] | ((uint32_t)frame[1] << 8) | ((uint32_t)frame[2] << 16) | ((frame[2] & 0x80) ? 0xFF000000u : 0u);
+		l = (float)((int32_t)u0) / 8388608.0f;
+		if (channels > 1)
+		{
+			uint32_t u1 = (uint32_t)frame[3] | ((uint32_t)frame[4] << 8) | ((uint32_t)frame[5] << 16) | ((frame[5] & 0x80) ? 0xFF000000u : 0u);
+			r = (float)((int32_t)u1) / 8388608.0f;
+		}
+		else
+		{
+			r = l;
+		}
+	}
 	else if (!isFloat && bitsPerSample == 32)
 	{
 		const int32_t *s = (const int32_t *)frame;
@@ -117,7 +131,7 @@ static DWORD WINAPI audio_capture_thread(LPVOID param)
 		if (SUCCEEDED(hrCo)) CoUninitialize();
 		return 0;
 	}
-	opus_encoder_ctl(enc, OPUS_SET_BITRATE(48000));
+	opus_encoder_ctl(enc, OPUS_SET_BITRATE(64000));
 	opus_encoder_ctl(enc, OPUS_SET_COMPLEXITY(5));
 	opus_encoder_ctl(enc, OPUS_SET_VBR(1));
 
@@ -170,14 +184,14 @@ static DWORD WINAPI audio_capture_thread(LPVOID param)
 			goto cleanup_device;
 		}
 
-		if (srcCh <= 0 || srcRate == 0 || blockAlign <= 0 || !((isFloat && bits == 32) || (!isFloat && (bits == 16 || bits == 32))))
+		if (srcCh <= 0 || srcRate == 0 || blockAlign <= 0 || !((isFloat && bits == 32) || (!isFloat && (bits == 16 || bits == 24 || bits == 32))))
 		{
 			goto cleanup_device;
 		}
 
 		step = (double)srcRate / (double)AUDIO_TARGET_RATE;
 
-		hr = pClient->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 400000, 0, pwfx, NULL);
+		hr = pClient->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 2000000, 0, pwfx, NULL);
 		if (FAILED(hr)) goto cleanup_device;
 
 		hr = pClient->GetService(__uuidof(IAudioCaptureClient), (void **)&pCapture);
@@ -186,7 +200,7 @@ static DWORD WINAPI audio_capture_thread(LPVOID param)
 		hr = pClient->Start();
 		if (FAILED(hr)) goto cleanup_device;
 
-		while (WaitForSingleObject(g_audioStopEvent, 10) == WAIT_TIMEOUT)
+		while (WaitForSingleObject(g_audioStopEvent, 5) == WAIT_TIMEOUT)
 		{
 			UINT32 pktFrames = 0;
 			hr = pCapture->GetNextPacketSize(&pktFrames);
@@ -253,27 +267,22 @@ static DWORD WINAPI audio_capture_thread(LPVOID param)
 					}
 					else
 					{
-						while (phase < (double)numFrames)
+						while (phase < (double)numFrames - 1.0)
 						{
-							int idx = (int)phase;
-							double frac = phase - (double)idx;
 							float l0, r0, l1, r1;
-							if (idx < 0)
+							double frac;
+							if (phase < 0.0)
 							{
+								frac = phase + 1.0;
 								l0 = prevL; r0 = prevR;
 								audio_read_sample_lr(pData, srcCh, bits, isFloat, &l1, &r1);
 							}
 							else
 							{
+								UINT32 idx = (UINT32)phase;
+								frac = phase - (double)idx;
 								audio_read_sample_lr(pData + (size_t)idx * (size_t)blockAlign, srcCh, bits, isFloat, &l0, &r0);
-								if ((UINT32)(idx + 1) < numFrames)
-								{
-									audio_read_sample_lr(pData + (size_t)(idx + 1) * (size_t)blockAlign, srcCh, bits, isFloat, &l1, &r1);
-								}
-								else
-								{
-									l1 = l0; r1 = r0;
-								}
+								audio_read_sample_lr(pData + (size_t)(idx + 1) * (size_t)blockAlign, srcCh, bits, isFloat, &l1, &r1);
 							}
 							pcm48[pcmCount * 2] = (float)(l0 + (l1 - l0) * frac);
 							pcm48[pcmCount * 2 + 1] = (float)(r0 + (r1 - r0) * frac);
