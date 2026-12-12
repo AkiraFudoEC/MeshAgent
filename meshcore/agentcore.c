@@ -2822,6 +2822,8 @@ void MeshServer_SendAgentInfo(MeshAgentHostContainer* agent, ILibWebClient_State
 			}
 		}
 		duk_pop(agent->meshCoreCtx);
+#ifndef WIN32
+		// Windows already sets batteryState via native GetSystemPowerStatus(); avoid spawning powershell.exe on connect.
 		if (info->platformType != htonl(MeshCommand_AuthInfo_PlatformType_VIRTUAL))
 		{
 			if (duk_peval_string(agent->meshCoreCtx, "require('identifiers').isBatteryPowered();") == 0)
@@ -2833,6 +2835,7 @@ void MeshServer_SendAgentInfo(MeshAgentHostContainer* agent, ILibWebClient_State
 			}
 			duk_pop(agent->meshCoreCtx);
 		}
+#endif
 	}
 
 
